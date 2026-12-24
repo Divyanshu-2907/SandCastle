@@ -89,6 +89,31 @@ def _load_run(db: Session, run_id: uuid.UUID) -> Run | None:
     return db.scalar(select(Run).options(selectinload(Run.task)).where(Run.id == run_id))
 
 
+def _claim_queued(db: Session, run_id: uuid.UUID, started_at: datetime) -> bool:
+    """Take a queued run for this worker, or report that someone else has it.
+
+    A conditional UPDATE rather than a status check followed by a write: the
+    WHERE clause is the lock, the same trick the stale-run sweeper uses. Reading
+    the status and then setting it are two statements, and under READ COMMITTED
+    two workers handed the same delivery both see `queued` before either
+    commits, so both would pass the check. They then collide further in -- the
+    sandbox names its container after the run id, so the second gets a 409 from
+    Docker, fails the run, and the first overwrites that with its own result
+    when it finishes. Only one UPDATE can match.
+    """
+    claimed = db.execute(
+        update(Run)
+        .where(and_(Run.id == run_id, Run.status == RunStatus.QUEUED))
+        .values(status=RunStatus.RUNNING, started_at=started_at)
+        .returning(Run.id),
+        # Nothing reads the ORM objects afterwards, and asking to synchronise
+        # would conflict with the RETURNING above.
+        execution_options={"synchronize_session": False},
+    ).first()
+    db.commit()
+    return claimed is not None
+
+
 def _mark(db: Session, run: Run, status: RunStatus, **fields) -> None:
     run.status = status
     for key, value in fields.items():
@@ -114,15 +139,22 @@ def run_agent_task(self, run_id: str) -> dict:  # noqa: ANN001 - Celery passes s
         if run is None:
             logger.error("run %s no longer exists; nothing to do", run_id)
             return {"run_id": run_id, "status": "missing"}
-        if run.status != RunStatus.QUEUED:
-            # Guards against a duplicate delivery re-running finished work.
-            logger.warning("run %s is %s, not queued; skipping", run_id, run.status)
-            return {"run_id": run_id, "status": run.status.value}
 
+        # Read before the claim: these never change, and after the UPDATE the
+        # loaded object is stale.
         task = run.task
         repo_url, description = task.repo_url, task.description
         model, max_steps = run.agent_model, run.max_steps
-        _mark(db, run, RunStatus.RUNNING, started_at=datetime.now(UTC))
+        started_at = datetime.now(UTC)
+
+        if not _claim_queued(db, run_uuid, started_at):
+            current = db.scalar(select(Run.status).where(Run.id == run_uuid))
+            logger.warning("run %s is %s, not queued; skipping", run_id, current)
+            return {"run_id": run_id, "status": current.value if current else "missing"}
+
+        # After the commit, same ordering rule as every other event here: a
+        # subscriber that reacts by re-reading the run must find it running.
+        publish_status(run_uuid, RunStatus.RUNNING.value, started_at=started_at)
 
     recorder = StepRecorder(run_uuid)
     # A NoopTracer unless both Langfuse keys are configured, so an unconfigured

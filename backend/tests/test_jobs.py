@@ -438,3 +438,84 @@ def test_the_workspace_is_removed_even_when_the_clone_fails(wiring, queued_run) 
 
     assert wiring["roots"], "no workspace was created"
     assert all(not root.exists() for root in wiring["roots"])
+
+
+# -- claiming the run -----------------------------------------------------
+
+
+def test_claiming_a_queued_run_succeeds_once(queued_run) -> None:
+    from datetime import UTC, datetime
+
+    from app.db.session import SessionLocal
+    from app.jobs import _claim_queued
+    from app.models import RunStatus
+
+    run_uuid = uuid.UUID(queued_run["run_id"])
+    with SessionLocal() as db:
+        assert _claim_queued(db, run_uuid, datetime.now(UTC)) is True
+        # Second attempt on a row that is no longer queued.
+        assert _claim_queued(db, run_uuid, datetime.now(UTC)) is False
+
+    saved = load(queued_run["run_id"])
+    assert saved["status"] is RunStatus.RUNNING
+    assert saved["started_at"] is not None
+
+
+def test_two_workers_racing_for_one_run_produce_exactly_one_winner(queued_run) -> None:
+    """The reason the claim is a conditional UPDATE rather than a check.
+
+    Both sessions reach the statement together. Under READ COMMITTED the loser
+    blocks on the row lock, then re-evaluates its WHERE against the committed
+    row and matches nothing -- which is the whole point: a check-then-set would
+    have let both through, because both would have read `queued` first.
+    """
+    import threading
+    from datetime import UTC, datetime
+
+    from app.db.session import SessionLocal
+    from app.jobs import _claim_queued
+
+    run_uuid = uuid.UUID(queued_run["run_id"])
+    at_the_line = threading.Barrier(2, timeout=20)
+    outcomes: list[bool] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        try:
+            with SessionLocal() as db:
+                at_the_line.wait()
+                claimed = _claim_queued(db, run_uuid, datetime.now(UTC))
+            with lock:
+                outcomes.append(claimed)
+        except BaseException as exc:  # noqa: BLE001 - reported from the main thread
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=40)
+        assert not thread.is_alive(), "a claim deadlocked"
+
+    assert not errors, f"a worker raised: {errors}"
+    assert sorted(outcomes) == [False, True], f"expected one winner, got {outcomes}"
+
+
+def test_the_loser_reports_the_status_the_winner_set(wiring, queued_run) -> None:
+    """`run_agent_task` on a run another worker already claimed does no work."""
+    from datetime import UTC, datetime
+
+    from app.db.session import SessionLocal
+    from app.jobs import _claim_queued, run_agent_task
+
+    run_uuid = uuid.UUID(queued_run["run_id"])
+    with SessionLocal() as db:
+        assert _claim_queued(db, run_uuid, datetime.now(UTC)) is True
+
+    result = run_agent_task(queued_run["run_id"])
+
+    assert result["status"] == "running"
+    assert wiring["clone_calls"] == 0, "work started for a run another worker holds"
+    assert wiring["statuses"] == [], "a skipped run published a status change"
