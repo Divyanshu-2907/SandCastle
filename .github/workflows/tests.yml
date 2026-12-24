@@ -1,0 +1,218 @@
+name: tests
+
+# Pushes to main, and every pull request. Deliberately not every push to every
+# branch: a PR from a branch in this repo would match both triggers, and the
+# concurrency group below cannot collapse them because push and pull_request
+# see different github.ref values (refs/heads/... against refs/pull/N/merge).
+# Limiting push to main makes each change run once -- on the PR, then again on
+# main when it lands.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Supersede earlier runs of the same ref: pushing twice to one PR need not pay
+# for both.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The uv the Dockerfiles pin, so CI resolves the lockfile the same way.
+  UV_VERSION: "0.5.11"
+  PYTHON_VERSION: "3.11"
+  # Matches docker/frontend.Dockerfile.
+  NODE_VERSION: "22"
+
+jobs:
+  backend:
+    name: backend (postgres + redis)
+    runs-on: ubuntu-latest
+
+    services:
+      # pgvector, not plain postgres: the first migration runs
+      # CREATE EXTENSION vector and the schema has a vector column.
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: sandcastle
+          POSTGRES_PASSWORD: sandcastle
+          POSTGRES_DB: sandcastle
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sandcastle"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      # Eight WebSocket tests open a real subscriber connection; they fail
+      # against an unreachable broker, so this is not optional.
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      # Every value here is a dummy. No test in this job reaches Gemini,
+      # Anthropic or Langfuse: the model is a scripted fake and the tracer is a
+      # NoopTracer whenever the Langfuse keys are blank, which they are.
+      DATABASE_URL: postgresql+psycopg2://sandcastle:sandcastle@localhost:5432/sandcastle
+      TEST_ADMIN_DATABASE_URL: postgresql+psycopg2://sandcastle:sandcastle@localhost:5432/postgres
+      REDIS_URL: redis://localhost:6379/0
+      JWT_SECRET: ci-not-a-real-secret
+      GEMINI_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      LANGFUSE_PUBLIC_KEY: ""
+      LANGFUSE_SECRET_KEY: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install uv
+        run: pip install "uv==${UV_VERSION}"
+
+      - name: Install dependencies from uv.lock
+        working-directory: backend
+        # --frozen fails rather than re-resolving, so CI cannot quietly drift
+        # onto different versions than the images and the lockfile.
+        run: |
+          uv export --frozen --no-emit-project --format requirements-txt -o /tmp/requirements.txt
+          uv pip install --system -r /tmp/requirements.txt
+
+      - name: Run migrations against an empty database
+        working-directory: backend
+        # A database the tests never touch: the suite builds its schema with
+        # create_all, so without this step a broken migration would not be
+        # noticed until someone deployed.
+        run: |
+          python - <<'PY'
+          from sqlalchemy import create_engine, text
+          engine = create_engine(
+              "postgresql+psycopg2://sandcastle:sandcastle@localhost:5432/postgres",
+              isolation_level="AUTOCOMMIT",
+          )
+          with engine.connect() as conn:
+              conn.execute(text('DROP DATABASE IF EXISTS sandcastle_migrations'))
+              conn.execute(text('CREATE DATABASE sandcastle_migrations'))
+          PY
+          DATABASE_URL=postgresql+psycopg2://sandcastle:sandcastle@localhost:5432/sandcastle_migrations \
+            alembic upgrade head
+
+      - name: Backend tests
+        working-directory: backend
+        # -rs lists the reason for every skip, so a test quietly skipping
+        # itself in CI shows up instead of passing unnoticed. pipefail keeps
+        # the step failing when pytest fails, which tee would otherwise hide.
+        run: |
+          set -o pipefail
+          python -m pytest -m "not sandbox" -rs | tee /tmp/backend.txt
+
+      - name: Summarise
+        if: always()
+        # Counts on the run page, so "how many passed and how many skipped" is
+        # answerable without opening the logs.
+        run: |
+          {
+            echo '### backend (postgres + redis)'
+            echo '```'
+            tail -n 4 /tmp/backend.txt 2>/dev/null || echo 'no output captured'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies from package-lock.json
+        working-directory: frontend
+        # npm ci, not npm install: it installs exactly the lockfile and fails
+        # if package.json and the lock disagree.
+        run: npm ci
+
+      - name: Type-check
+        working-directory: frontend
+        run: npx tsc -b
+
+      - name: Frontend tests
+        working-directory: frontend
+        run: |
+          set -o pipefail
+          npm run test | tee /tmp/frontend.txt
+
+      - name: Summarise
+        if: always()
+        run: |
+          {
+            echo '### frontend'
+            echo '```'
+            grep -E 'Test Files|Tests ' /tmp/frontend.txt 2>/dev/null || echo 'no output captured'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sandbox:
+    name: sandbox (docker)
+    runs-on: ubuntu-latest
+    # Separate because these tests create real containers. They are the slowest
+    # and the only ones that need a Docker daemon, so a failure here is a
+    # different kind of problem from a failing unit test.
+    env:
+      DATABASE_URL: postgresql+psycopg2://sandcastle:sandcastle@localhost:5432/unused
+      JWT_SECRET: ci-not-a-real-secret
+      SANDBOX_IMAGE: sandcastle-sandbox:latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install uv
+        run: pip install "uv==${UV_VERSION}"
+
+      - name: Install dependencies from uv.lock
+        working-directory: backend
+        run: |
+          uv export --frozen --no-emit-project --format requirements-txt -o /tmp/requirements.txt
+          uv pip install --system -r /tmp/requirements.txt
+
+      - name: Build the sandbox image
+        # The image the agent's code executes in. Pulled rather than built at
+        # run time in production; here it has to exist before the tests run.
+        run: docker build -t sandcastle-sandbox:latest ./sandbox
+
+      - name: Sandbox tests
+        working-directory: backend
+        # The runner's own Docker socket, rather than the socket proxy the
+        # worker uses: there is no untrusted code to contain in CI, and the
+        # proxy is about what the worker may do, not what the tests need.
+        run: |
+          set -o pipefail
+          python -m pytest -m sandbox -rs | tee /tmp/sandbox.txt
+
+      - name: Summarise
+        if: always()
+        run: |
+          {
+            echo '### sandbox (docker)'
+            echo '```'
+            tail -n 4 /tmp/sandbox.txt 2>/dev/null || echo 'no output captured'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

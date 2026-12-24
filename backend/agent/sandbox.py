@@ -154,6 +154,14 @@ class Sandbox:
         """
 
         def kill_it() -> None:
+            # The flag goes up before the kill, not after, and the order is
+            # load-bearing. `app/jobs.py` reads `box.timed_out` to decide
+            # whether a finished run hit its wall clock. Setting it after
+            # `kill()` would leave a window where the container is already dead
+            # and the flag still says False, so a run killed by the watchdog
+            # could be reported as an ordinary failure. Callers that need the
+            # container to actually be gone have to wait for it; this flag only
+            # ever means "the watchdog decided to kill".
             self._killed_by_watchdog.set()
             logger.warning(
                 "run %s exceeded %ss; killing sandbox",
