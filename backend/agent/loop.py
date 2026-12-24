@@ -7,10 +7,11 @@ as it happens (Phase 3 streams them to Postgres and Redis from `on_step`).
 
 import logging
 import uuid
-from celery.exceptions import SoftTimeLimitExceeded
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from celery.exceptions import SoftTimeLimitExceeded
 
 from agent.backends import LocalBackend, WorkspaceBackend
 from agent.llm import DEFAULT_PROVIDER, LLMClient, LLMError, ToolOutcome, build_client

@@ -17,9 +17,10 @@ import io
 import logging
 import shlex
 import tarfile
-from celery.exceptions import SoftTimeLimitExceeded
 from pathlib import Path
 from typing import Any, Protocol
+
+from celery.exceptions import SoftTimeLimitExceeded
 
 from agent.executors import DEFAULT_COMMAND_TIMEOUT, CommandOutcome, truncate
 from agent.guardrails import resolve_in_workspace

@@ -14,10 +14,11 @@ import os
 import random
 import re
 import time
-from celery.exceptions import SoftTimeLimitExceeded
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
+
+from celery.exceptions import SoftTimeLimitExceeded
 
 logger = logging.getLogger(__name__)
 

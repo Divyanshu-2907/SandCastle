@@ -29,6 +29,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from celery.exceptions import SoftTimeLimitExceeded
+
 from agent.backends import WORKSPACE_DIR, DockerBackend
 
 logger = logging.getLogger(__name__)
@@ -75,6 +77,10 @@ def get_docker_client():
 
     try:
         return docker.from_env()
+    except SoftTimeLimitExceeded:
+        # Celery is stopping this worker. "Cannot reach the Docker API" is a
+        # different problem and would send someone looking at the daemon.
+        raise
     except Exception as exc:  # noqa: BLE001 - surfaced as a run failure
         raise SandboxError(f"cannot reach the Docker API: {exc}") from exc
 
@@ -138,6 +144,12 @@ class Sandbox:
                 working_dir=WORKSPACE_DIR,
                 auto_remove=False,  # we remove it ourselves, so failures stay inspectable
             )
+        except SoftTimeLimitExceeded:
+            # Celery is stopping this worker mid-start. Clean up what was
+            # already created, then let the task record it as a task timeout
+            # rather than as a sandbox that would not start.
+            self.cleanup()
+            raise
         except Exception as exc:  # noqa: BLE001
             self.cleanup()
             raise SandboxError(f"could not start the sandbox container: {exc}") from exc

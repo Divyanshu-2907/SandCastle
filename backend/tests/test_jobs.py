@@ -519,3 +519,23 @@ def test_the_loser_reports_the_status_the_winner_set(wiring, queued_run) -> None
     assert result["status"] == "running"
     assert wiring["clone_calls"] == 0, "work started for a run another worker holds"
     assert wiring["statuses"] == [], "a skipped run published a status change"
+
+
+def test_a_timeout_starting_the_sandbox_is_recorded_as_task_timeout(
+    wiring, queued_run
+) -> None:
+    """The limit can fire while Docker is still starting the container, before
+    the agent exists to report anything."""
+    from app.jobs import run_agent_task
+    from app.models import RunStatus
+
+    wiring["sandbox_error"] = SoftTimeLimitExceeded()
+
+    run_agent_task(queued_run["run_id"])
+
+    saved = load(queued_run["run_id"])
+    assert saved["status"] is RunStatus.FAILED
+    assert saved["stop_reason"] == "task_timeout"
+    assert "time limit" in (saved["error_message"] or "")
+    # The workspace is still released: the finally clause runs on this path too.
+    assert all(not root.exists() for root in wiring["roots"])

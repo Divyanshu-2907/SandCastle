@@ -7,6 +7,7 @@ directory (CLI, tests) or a sandbox container (the worker) without knowing which
 from typing import Any
 
 from celery.exceptions import SoftTimeLimitExceeded
+
 from agent.backends import FileNotFound, WorkspaceBackend, WorkspaceError
 from agent.executors import DEFAULT_COMMAND_TIMEOUT, truncate
 from agent.guardrails import CommandRejected, PathOutsideWorkspace, check_command

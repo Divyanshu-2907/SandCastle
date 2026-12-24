@@ -202,3 +202,98 @@ def test_an_ordinary_tool_failure_is_still_reported_to_the_model() -> None:
     result = Toolbox(BrokenBackend()).dispatch("read_file", {"path": "README.md"})
     assert result.is_error
     assert "disk is unhappy" in result.text
+
+
+# -- starting the sandbox -------------------------------------------------
+
+
+class FakeVolume:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.removed = False
+
+    def remove(self, force: bool = False) -> None:
+        self.removed = True
+
+
+class TimingOutDockerClient:
+    """Creates a volume, then is interrupted starting the container."""
+
+    def __init__(self) -> None:
+        self.volume = None
+        self.volumes = self._Volumes(self)
+        self.containers = self._Containers()
+
+    class _Volumes:
+        def __init__(self, parent) -> None:
+            self.parent = parent
+
+        def create(self, name: str, labels=None):
+            self.parent.volume = FakeVolume(name)
+            return self.parent.volume
+
+    class _Containers:
+        def run(self, *_args, **_kwargs):
+            raise SoftTimeLimitExceeded()
+
+
+def test_sandbox_start_lets_the_timeout_through_and_still_cleans_up() -> None:
+    """`start` converts any failure into SandboxError so the run reports a
+    sandbox problem. A timeout reported that way hides the real reason, and the
+    volume it already created must still be released either way."""
+    from agent.sandbox import Sandbox
+
+    client = TimingOutDockerClient()
+    box = Sandbox(uuid.uuid4(), client=client)
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        box.start()
+
+    assert client.volume is not None, "no volume was created to clean up"
+    assert client.volume.removed, "the volume survived a timed-out start"
+    assert box.volume is None
+
+
+def test_an_ordinary_start_failure_is_still_a_sandbox_error() -> None:
+    """The guard must not turn every start failure into a raw exception."""
+    from agent.sandbox import Sandbox, SandboxError
+
+    class BrokenClient(TimingOutDockerClient):
+        class _Containers:
+            def run(self, *_args, **_kwargs):
+                raise RuntimeError("no such image")
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.containers = self._Containers()
+
+    client = BrokenClient()
+    with pytest.raises(SandboxError, match="could not start the sandbox container"):
+        Sandbox(uuid.uuid4(), client=client).start()
+    assert client.volume.removed
+
+
+def test_get_docker_client_lets_the_timeout_through(monkeypatch) -> None:
+    """Connecting is wrapped the same way, and reports 'cannot reach the
+    Docker API' -- which a stopped worker is not."""
+    import docker
+
+    import agent.sandbox as sandbox_module
+
+    monkeypatch.setattr(docker, "from_env", _timeout)
+    with pytest.raises(SoftTimeLimitExceeded):
+        sandbox_module.get_docker_client()
+
+
+def test_an_unreachable_docker_is_still_a_sandbox_error(monkeypatch) -> None:
+    import docker
+
+    import agent.sandbox as sandbox_module
+    from agent.sandbox import SandboxError
+
+    def refuse():
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(docker, "from_env", refuse)
+    with pytest.raises(SandboxError, match="cannot reach the Docker API"):
+        sandbox_module.get_docker_client()
