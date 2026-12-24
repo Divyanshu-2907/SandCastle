@@ -103,8 +103,23 @@ jobs:
       - name: Backend tests
         working-directory: backend
         # -rs lists the reason for every skip, so a test quietly skipping
-        # itself in CI shows up instead of passing unnoticed.
-        run: python -m pytest -m "not sandbox" -rs
+        # itself in CI shows up instead of passing unnoticed. pipefail keeps
+        # the step failing when pytest fails, which tee would otherwise hide.
+        run: |
+          set -o pipefail
+          python -m pytest -m "not sandbox" -rs | tee /tmp/backend.txt
+
+      - name: Summarise
+        if: always()
+        # Counts on the run page, so "how many passed and how many skipped" is
+        # answerable without opening the logs.
+        run: |
+          {
+            echo '### backend (postgres + redis)'
+            echo '```'
+            tail -n 4 /tmp/backend.txt 2>/dev/null || echo 'no output captured'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   frontend:
     name: frontend
@@ -130,7 +145,19 @@ jobs:
 
       - name: Frontend tests
         working-directory: frontend
-        run: npm run test
+        run: |
+          set -o pipefail
+          npm run test | tee /tmp/frontend.txt
+
+      - name: Summarise
+        if: always()
+        run: |
+          {
+            echo '### frontend'
+            echo '```'
+            grep -E 'Test Files|Tests ' /tmp/frontend.txt 2>/dev/null || echo 'no output captured'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   sandbox:
     name: sandbox (docker)
@@ -169,4 +196,16 @@ jobs:
         # The runner's own Docker socket, rather than the socket proxy the
         # worker uses: there is no untrusted code to contain in CI, and the
         # proxy is about what the worker may do, not what the tests need.
-        run: python -m pytest -m sandbox -rs
+        run: |
+          set -o pipefail
+          python -m pytest -m sandbox -rs | tee /tmp/sandbox.txt
+
+      - name: Summarise
+        if: always()
+        run: |
+          {
+            echo '### sandbox (docker)'
+            echo '```'
+            tail -n 4 /tmp/sandbox.txt 2>/dev/null || echo 'no output captured'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
