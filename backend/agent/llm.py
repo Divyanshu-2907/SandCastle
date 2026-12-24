@@ -18,6 +18,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
 
+from celery.exceptions import SoftTimeLimitExceeded
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_PROVIDER = "gemini"
@@ -323,6 +325,10 @@ class GeminiClient(LLMClient):
 
         try:
             raw = _retry(request, f"gemini {self.model}")
+        except SoftTimeLimitExceeded:
+            # Celery is stopping this worker, not reporting a provider failure.
+            # Normalised into LLMError the agent would answer with another turn.
+            raise
         except Exception as exc:  # noqa: BLE001 - normalised into LLMError below
             raise LLMError(_describe_gemini_error(exc, self.model)) from exc
 

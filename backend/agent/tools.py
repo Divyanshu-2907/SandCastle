@@ -6,6 +6,8 @@ directory (CLI, tests) or a sandbox container (the worker) without knowing which
 
 from typing import Any
 
+from celery.exceptions import SoftTimeLimitExceeded
+
 from agent.backends import FileNotFound, WorkspaceBackend, WorkspaceError
 from agent.executors import DEFAULT_COMMAND_TIMEOUT, truncate
 from agent.guardrails import CommandRejected, PathOutsideWorkspace, check_command
@@ -174,6 +176,10 @@ class Toolbox:
         except WorkspaceError as exc:
             detail = str(exc) or type(exc).__name__
             return ToolResult(text=detail, payload={"error": detail}, is_error=True)
+        except SoftTimeLimitExceeded:
+            # Celery is stopping this worker, not reporting a failed tool.
+            # Reported to the model, it would simply try something else.
+            raise
         except Exception as exc:  # noqa: BLE001 - reported to the model, never kills the run
             detail = f"{type(exc).__name__}: {exc}"
             return ToolResult(text=detail, payload={"error": detail}, is_error=True)

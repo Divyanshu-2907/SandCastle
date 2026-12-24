@@ -11,6 +11,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from celery.exceptions import SoftTimeLimitExceeded
+
 from agent.backends import LocalBackend, WorkspaceBackend
 from agent.llm import DEFAULT_PROVIDER, LLMClient, LLMError, ToolOutcome, build_client
 from agent.schemas import AgentResult, AgentStep
@@ -139,6 +141,9 @@ class AgentLoop:
         if self.on_step is not None:
             try:
                 self.on_step(step)
+            except SoftTimeLimitExceeded:
+                # A broken sink must not kill a run; a stopping worker must.
+                raise
             except Exception:  # noqa: BLE001 - a failing sink must not kill the run
                 logger.exception("on_step callback failed for step %s", step.step_number)
         return step
@@ -171,6 +176,11 @@ class AgentLoop:
                 self._drive()
             except LLMError as exc:
                 self._fail(str(exc))
+            except SoftTimeLimitExceeded:
+                # Celery is stopping this worker, not reporting a bad run. The
+                # task owns that outcome and records it as task_timeout; caught
+                # here it becomes an ordinary error with a bare exception name.
+                raise
             except Exception as exc:  # noqa: BLE001 - the run fails, the worker survives
                 logger.exception("agent loop crashed")
                 self._fail(f"{type(exc).__name__}: {exc}")
