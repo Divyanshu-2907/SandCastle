@@ -152,6 +152,11 @@ jobs:
 
       - name: Frontend tests
         working-directory: frontend
+        env:
+          # vitest writes ANSI colour codes when it thinks something is
+          # watching; tee captures them verbatim and the job summary renders
+          # them as literal escape sequences.
+          NO_COLOR: "1"
         run: |
           set -o pipefail
           npm run test | tee /tmp/frontend.txt
