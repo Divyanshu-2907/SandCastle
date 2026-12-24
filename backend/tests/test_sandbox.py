@@ -278,8 +278,24 @@ def test_wall_clock_watchdog_kills_the_container(docker_client, repo: Path) -> N
                 break
 
         assert box.timed_out, "the watchdog never fired"
-        box.container.reload()
-        assert box.container.status != "running"
+
+        # `timed_out` means the watchdog decided to kill, not that Docker has
+        # finished doing it: the flag is set before `container.kill()` is even
+        # issued, and the daemon's status transition is asynchronous after
+        # that. Measured at ~0.1s on an idle machine, longer when the rest of
+        # this suite is competing for the daemon -- which made a single
+        # immediate read fail roughly one run in three.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            box.container.reload()
+            if box.container.status != "running":
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail(
+                f"container {box.container.short_id} was still running 10s after the "
+                f"watchdog fired; status={box.container.status!r}"
+            )
 
 
 # -- cleanup --------------------------------------------------------------

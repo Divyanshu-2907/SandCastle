@@ -1,11 +1,18 @@
 name: tests
 
-# Push and pull request. A PR from a branch in this repo matches both, so the
-# concurrency group below cancels the superseded run rather than paying twice.
+# Pushes to main, and every pull request. Deliberately not every push to every
+# branch: a PR from a branch in this repo would match both triggers, and the
+# concurrency group below cannot collapse them because push and pull_request
+# see different github.ref values (refs/heads/... against refs/pull/N/merge).
+# Limiting push to main makes each change run once -- on the PR, then again on
+# main when it lands.
 on:
   push:
+    branches: [main]
   pull_request:
 
+# Supersede earlier runs of the same ref: pushing twice to one PR need not pay
+# for both.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
