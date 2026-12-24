@@ -1,0 +1,102 @@
+name: eval
+
+# Manual only. Every run spends real Gemini quota, so it is never attached to
+# push or pull_request.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Model to evaluate"
+        required: false
+        default: "gemini-2.5-flash"
+      langfuse:
+        description: "Record the run in Langfuse"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  # One eval at a time: two concurrent runs would race for the same quota and
+  # both would report could_not_run.
+  group: eval
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: smoke evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      PYTHON_VERSION: "3.11"
+      UV_VERSION: "0.5.11"
+      # Inputs go through the environment, never interpolated into a shell
+      # command: `${{ }}` inside a run block is substituted before the shell
+      # sees it, so a crafted input would be executed rather than read.
+      EVAL_MODEL: ${{ inputs.model }}
+      EVAL_USE_LANGFUSE: ${{ inputs.langfuse }}
+      SANDBOX_IMAGE: sandcastle-sandbox:latest
+      # The agent's own keys. Added to the repository by hand; nothing here
+      # writes or echoes them.
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      LANGFUSE_HOST: ${{ secrets.LANGFUSE_HOST }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install uv
+        run: pip install "uv==${UV_VERSION}"
+
+      - name: Install dependencies from uv.lock
+        working-directory: backend
+        run: |
+          uv export --frozen --no-emit-project --format requirements-txt -o /tmp/requirements.txt
+          uv pip install --system -r /tmp/requirements.txt
+
+      - name: Check the key is present
+        # Fail here with a clear message rather than six could_not_run results.
+        run: |
+          if [ -z "${GEMINI_API_KEY}" ]; then
+            echo "GEMINI_API_KEY is not set. Add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - name: Build the sandbox image
+        run: docker build -t sandcastle-sandbox:latest ./sandbox
+
+      - name: Run the smoke evaluation
+        working-directory: backend
+        run: |
+          set -o pipefail
+          args=""
+          if [ "${EVAL_USE_LANGFUSE}" != "true" ]; then
+            args="--no-langfuse"
+          fi
+          python -m evals.experiment --model "${EVAL_MODEL}" --json /tmp/eval.json $args \
+            | tee /tmp/eval.txt
+
+      - name: Summarise
+        if: always()
+        run: |
+          {
+            echo "### smoke evaluation"
+            echo '```'
+            cat /tmp/eval.txt 2>/dev/null || echo 'the run produced no output'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: |
+            /tmp/eval.json
+            /tmp/eval.txt
+          if-no-files-found: warn

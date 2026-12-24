@@ -1,0 +1,7 @@
+{
+  "id": "already-correct",
+  "description": "Make sure README.md has a one-line description under the title. If it already does, change nothing.",
+  "expected_output": "The README already has a description, so the correct result is an unchanged repository.",
+  "expected_files": [],
+  "max_steps": 8
+}

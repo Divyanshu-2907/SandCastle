@@ -1,0 +1,14 @@
+# Default: let git normalise text in the working tree.
+* text=auto
+
+# Fixtures and patches must keep LF on every platform. A patch written with
+# CRLF does not apply, and a fixture checked out with CRLF compares unequal to
+# the workspace that comes back out of a Linux container, which would fail
+# every eval on a Windows checkout for a reason that has nothing to do with the
+# agent.
+backend/evals/fixtures/** text eol=lf
+backend/evals/tasks/** text eol=lf
+*.patch text eol=lf
+
+# Shell scripts run on Linux regardless of where they are edited.
+*.sh text eol=lf

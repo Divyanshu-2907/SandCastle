@@ -1,0 +1,7 @@
+{
+  "id": "fix-docstring-typo",
+  "description": "There is a typo in one docstring in numeric.py: 'Retrun' should be 'Return'. Fix only that.",
+  "expected_output": "The single misspelled docstring in numeric.py reads 'Return value plus 10.'. Nothing else changes.",
+  "expected_files": ["numeric.py"],
+  "max_steps": 8
+}

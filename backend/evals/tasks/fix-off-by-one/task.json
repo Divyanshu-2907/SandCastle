@@ -1,0 +1,7 @@
+{
+  "id": "fix-off-by-one",
+  "description": "inclusive(start, end) in ranges.py should include end, but it stops one short. Fix it.",
+  "expected_output": "ranges.py returns every integer from start to end inclusive. Only ranges.py changes.",
+  "expected_files": ["ranges.py"],
+  "max_steps": 8
+}

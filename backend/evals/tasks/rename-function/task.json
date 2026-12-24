@@ -1,0 +1,7 @@
+{
+  "id": "rename-function",
+  "description": "Rename calc() in shapes.py to rectangle_area(), and update its caller in report.py.",
+  "expected_output": "shapes.py defines rectangle_area() and report.py calls it. Both files change, nothing else.",
+  "expected_files": ["shapes.py", "report.py"],
+  "max_steps": 10
+}

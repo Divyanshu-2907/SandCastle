@@ -1,0 +1,7 @@
+{
+  "id": "add-readme-line",
+  "description": "Add a one-line project description directly under the title in README.md.",
+  "expected_output": "README.md gains one short descriptive line under the '# toolbox' heading. Nothing else changes.",
+  "expected_files": ["README.md"],
+  "max_steps": 8
+}

@@ -392,10 +392,18 @@ class LangfuseTracer:
         public_key: str,
         secret_key: str,
         host: str | None = None,
+        own_trace: bool = True,
     ) -> None:
         self._client = _get_client(public_key, secret_key, host)
         self._root: Any = None
         self._attrs: Any = None
+        # Seeding the trace id makes this run its own trace, which is what a
+        # worker wants. Inside something that has already opened one -- a
+        # Langfuse experiment, which starts a trace per dataset item -- that
+        # same seed forces a second, disconnected trace and the run's spans are
+        # not where anyone looking at the experiment will find them. Set False
+        # to open the root span in whatever trace is already current.
+        self._own_trace = own_trace
 
     # -- run --------------------------------------------------------------
 
@@ -421,13 +429,15 @@ class LangfuseTracer:
                 tags=[f"model:{model}", f"provider:{provider}"],
             )
             self._attrs.__enter__()
-            self._root = self._client.start_observation(
-                trace_context={"trace_id": self._client.create_trace_id(seed=run_id)},
-                name=RUN_SPAN_NAME,
-                as_type="agent",
-                input=redact({"description": description, "repo_url": repo_url}),
-                metadata={"run_id": run_id, "model": model, "provider": provider},
-            )
+            start: dict[str, Any] = {
+                "name": RUN_SPAN_NAME,
+                "as_type": "agent",
+                "input": redact({"description": description, "repo_url": repo_url}),
+                "metadata": {"run_id": run_id, "model": model, "provider": provider},
+            }
+            if self._own_trace:
+                start["trace_context"] = {"trace_id": self._client.create_trace_id(seed=run_id)}
+            self._root = self._client.start_observation(**start)
         except Exception:  # noqa: BLE001 - an untraced run beats a failed run
             logger.exception("could not start the Langfuse trace for run %s", run_id)
             self._root = None
@@ -675,6 +685,7 @@ def build_tracer(
     public_key: str | None = None,
     secret_key: str | None = None,
     host: str | None = None,
+    own_trace: bool = True,
 ) -> Tracer:
     """A `LangfuseTracer` when both keys are set, a `NoopTracer` otherwise.
 
@@ -690,7 +701,12 @@ def build_tracer(
     if not public_key or not secret_key:
         return NoopTracer()
     try:
-        return LangfuseTracer(public_key=public_key, secret_key=secret_key, host=host or None)
+        return LangfuseTracer(
+            public_key=public_key,
+            secret_key=secret_key,
+            host=host or None,
+            own_trace=own_trace,
+        )
     except Exception:  # noqa: BLE001 - tracing is optional; the run is not
         logger.warning("Langfuse tracing unavailable; continuing untraced", exc_info=True)
         return NoopTracer()

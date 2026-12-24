@@ -543,6 +543,90 @@ in-memory OpenTelemetry exporter — span shapes, trace grouping, usage details,
 levels and redaction. It has not yet been run against a live Langfuse project,
 so the export path over the wire is unproven.
 
+## Evaluation (smoke test)
+
+A small smoke test, not a benchmark: six tiny fixture repositories in
+[backend/evals/fixtures/](backend/evals/fixtures/), one deterministic check
+each, recorded as a Langfuse dataset and experiment. Every check is ordinary
+code -- there is no LLM judge.
+
+```bash
+# locally, without touching Langfuse
+cd backend && python -m evals.experiment --no-langfuse
+```
+
+One task's correct answer is to **change nothing**: an agent that always edits
+something passes the other five and fails that one, which is the point of
+having it.
+
+### How a result is judged
+
+The workspace is copied out of the container with `get_archive` and compared
+with the fixture it started from, on the host. Git is not used for this: the
+agent can `git commit`, after which `git diff` is empty and the work looks
+undone, and command output through the sandbox is truncated at 8,000
+characters. Three questions, all of which must hold:
+
+1. **Only the expected files changed** -- for the change-nothing task, that set
+   is empty.
+2. **The task was done** -- a per-task `check.py` reading the resulting files.
+3. **Nothing else moved** -- no CRLF, no trailing whitespace on added lines, no
+   longer run of blank lines than the file already had, no lost trailing
+   newline. A real run of this agent produced a correct one-line README edit
+   and left two blank lines beside it; the content was right and the diff was
+   not.
+
+Two tasks are only decided by running the code. Their tests are copied into a
+**second, fresh sandbox** after the agent has finished -- never onto the host
+and never into the workspace the agent worked in, so there was nothing to read
+or edit.
+
+### Three outcomes, not two
+
+| outcome | meaning |
+|---|---|
+| `passed` | ran, and the checks held |
+| `failed` | ran, and did not solve it -- or stopped at the step limit, was refused, or timed out through its own doing |
+| `could_not_run` | 429, 5xx, a network failure, 401/403/404, or a sandbox that would not start |
+
+`could_not_run` is kept out of the pass rate: a quota error is not evidence
+about the agent, and counting it as a failure would make the suite read worse
+the more it is run. The classification comes from the HTTP status on the
+provider exception, not from matching error text, which changes between SDK
+versions. A run that stops with anything other than `end_turn` cannot pass,
+so a run that did nothing cannot pass the change-nothing task by accident.
+
+The tally is computed here rather than read back from Langfuse, which logs and
+skips an item whose check crashed. Every task is accounted for, and a missing
+or crashed result exits non-zero.
+
+### Cost
+
+One request per model turn. Real runs of tasks this size took 2-5 turns, so a
+full pass is roughly **24 requests**. The ceiling is 50 turns across the six
+tasks, and `MAX_RETRIES` is 6, so the true worst case is **300 requests** if
+every turn exhausts its retries. The run aborts on a quota refusal that
+survives every retry rather than spending the remainder.
+
+Free-tier limits are not reproduced here:
+[the rate-limit page](https://ai.google.dev/gemini-api/docs/rate-limits) no
+longer publishes per-model free-tier numbers for Gemini 2.5 Flash and directs
+you to [your own limits in AI Studio](https://aistudio.google.com/rate-limit).
+Daily quotas reset at midnight Pacific.
+
+### Running it in CI
+
+[.github/workflows/eval.yml](.github/workflows/eval.yml), `workflow_dispatch`
+only. It needs `GEMINI_API_KEY`, and `LANGFUSE_PUBLIC_KEY` /
+`LANGFUSE_SECRET_KEY` to record the run, added under Settings > Secrets and
+variables > Actions.
+
+**No pass threshold yet.** A six-task suite moves in steps of about 17 points,
+so one flaky task swings the score further than most real regressions would.
+Several unchanged runs are needed before a threshold would mean anything, and
+none have been recorded yet. The harness has not been run against Gemini or
+Langfuse Cloud at all so far -- only against fixed inputs in the test suite.
+
 ## Roadmap
 
 - [x] **Phase 0** — Scaffold: compose stack, health check, DB/Alembic wiring

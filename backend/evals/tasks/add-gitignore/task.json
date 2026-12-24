@@ -1,0 +1,7 @@
+{
+  "id": "add-gitignore",
+  "description": "Add a .gitignore that ignores the build/ directory and __pycache__.",
+  "expected_output": "A new .gitignore listing build/ and __pycache__. No existing file changes.",
+  "expected_files": [".gitignore"],
+  "max_steps": 8
+}
