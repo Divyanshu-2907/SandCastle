@@ -1,7 +1,10 @@
 # Sandcastle
 
-An evaluation and sandboxing platform for AI coding agents: submit a repo + task,
-watch an agent work it live, and score the result on tests, efficiency, and code quality.
+A sandboxing and observability platform for AI coding agents: submit a repo + task,
+watch an agent work it live in an isolated container, and inspect every step and the
+diff it produced. Scoring a run on tests, efficiency and code quality is **planned, not
+built** — the `scores` table exists and nothing writes to it yet ([Roadmap](#roadmap),
+Phase 7).
 
 > **Status:** Phase 6 — full UI: submit a task, watch it run live. See [Roadmap](#roadmap).
 
