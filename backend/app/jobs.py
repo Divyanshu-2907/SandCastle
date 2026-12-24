@@ -227,6 +227,9 @@ def run_agent_task(self, run_id: str) -> dict:  # noqa: ANN001 - Celery passes s
 def _save_diffs(run_id: uuid.UUID, backend) -> None:
     try:
         diffs = collect_file_diffs_via(backend)
+    except SoftTimeLimitExceeded:
+        # A missing diff must not fail a good run; a stopping worker must.
+        raise
     except Exception:  # noqa: BLE001 - a missing diff must not fail a good run
         logger.warning("could not collect diffs for run %s", run_id, exc_info=True)
         return

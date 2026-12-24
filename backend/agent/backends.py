@@ -17,6 +17,7 @@ import io
 import logging
 import shlex
 import tarfile
+from celery.exceptions import SoftTimeLimitExceeded
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -186,6 +187,10 @@ class DockerBackend:
         # names and contents cannot be reinterpreted as shell syntax.
         try:
             stream, _ = self.container.get_archive(f"{self.workdir}/{safe}")
+        except SoftTimeLimitExceeded:
+            # Celery is stopping this worker. Reported as FileNotFound it sends
+            # the agent looking for a missing file that is really a dead clock.
+            raise
         except Exception as exc:  # noqa: BLE001 - docker raises NotFound for both
             raise FileNotFound(path) from exc
 
