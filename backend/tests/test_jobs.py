@@ -89,6 +89,31 @@ class FakeBox:
         return FakeBackend()
 
 
+@pytest.fixture(autouse=True)
+def _task_uses_the_test_database(engine):
+    """Point the app's own SessionLocal at the disposable test database.
+
+    conftest sets DATABASE_URL, but other test modules import app code during
+    collection, so `settings.database_url` -- and the engine SessionLocal is
+    bound to -- are already fixed by then. Without this the task under test
+    writes to whatever database the environment named, which locally is the dev
+    one and in CI is an empty one.
+    """
+    from sqlalchemy import text
+
+    from app.db.session import SessionLocal
+
+    original = SessionLocal.kw["bind"]
+    SessionLocal.configure(bind=engine)
+    try:
+        with SessionLocal() as db:
+            name = db.scalar(text("SELECT current_database()"))
+        assert name.startswith("sandcastle_test_"), f"refusing to run against {name!r}"
+        yield
+    finally:
+        SessionLocal.configure(bind=original)
+
+
 @pytest.fixture
 def wiring(monkeypatch):
     """Replace only what would leave the process, and record what happened.
