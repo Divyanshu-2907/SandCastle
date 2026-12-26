@@ -25,8 +25,24 @@ from evals.sandbox_io import copy_workspace_out, stage_for_verification
 
 logger = logging.getLogger(__name__)
 
+# The system prompt tells the agent it is working in a git checkout, and the
+# guardrails exempt git from the network rules on that basis. A fixture copied
+# in as loose files is not one, so `git status` and `git diff` fail for a
+# reason that has nothing to do with the task. Fixtures are stored without a
+# .git directory -- nesting repositories inside this one causes more trouble
+# than it saves -- so one is made here instead.
+INIT_COMMANDS = (
+    "git init --quiet",
+    "git add -A",
+    "git commit --quiet -m 'fixture' --allow-empty",
+)
+
 # Long enough for a small task, short enough that a looping agent is noticed.
 VERIFY_TIMEOUT_SECONDS = 120
+
+# Returned when the check itself could not produce a verdict. Distinct from a
+# failed check: this one is our bug, and the run is not trustworthy.
+CHECK_CRASHED = object()
 
 
 @dataclass(slots=True)
@@ -44,6 +60,11 @@ class Attempt:
     requests: int = 0
     changed_files: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
+    # True when the verdict is missing because our own code failed -- a check
+    # that raised, or hidden tests that could not be run -- rather than because
+    # the provider did. The run's numbers cannot be trusted either way, but
+    # only this one is our bug, and it has to make the process exit non-zero.
+    harness_fault: bool = False
 
     @property
     def passed(self) -> bool:
@@ -62,7 +83,32 @@ class Attempt:
             "requests": self.requests,
             "changed_files": self.changed_files,
             "reasons": self.reasons,
+            "harness_fault": self.harness_fault,
         }
+
+
+def initialise_repo(backend) -> None:
+    """Make the seeded workspace a git repository with one commit.
+
+    The identity is configured between `git init` and the commit, not before:
+    `prepare_git_identity` writes repo-local config, and there is no repository
+    to write it into until init has run. The production path never notices,
+    because there the workspace arrives as a clone that already has one.
+    """
+    init, *rest = INIT_COMMANDS
+    _run_or_raise(backend, init)
+    prepare_git_identity(backend)
+    for command in rest:
+        _run_or_raise(backend, command)
+
+
+def _run_or_raise(backend, command: str) -> None:
+    outcome = backend.run(command, timeout=60)
+    if outcome.exit_code != 0:
+        raise SandboxError(
+            f"could not prepare the fixture repository ({command}): "
+            f"{(outcome.stderr or outcome.stdout).strip()}"
+        )
 
 
 def run_task(
@@ -98,7 +144,7 @@ def _attempt(task, *, model, tracer, build_client, root, record) -> Attempt:
     try:
         with sandbox_for(run_id, source=task.fixture) as box:
             backend = box.backend()
-            prepare_git_identity(backend)
+            initialise_repo(backend)
 
             loop = AgentLoop(
                 workspace=None,
@@ -131,6 +177,9 @@ def _attempt(task, *, model, tracer, build_client, root, record) -> Attempt:
 
     stop_reason = "sandbox_timeout" if timed_out else result.stop_reason
     check = _check(task, before=before, workspace=workspace, root=root, model=model)
+    broken = check is CHECK_CRASHED
+    if broken:
+        check = None
 
     outcome, detail = classify(
         stop_reason=stop_reason,
@@ -154,6 +203,7 @@ def _attempt(task, *, model, tracer, build_client, root, record) -> Attempt:
         requests=record.requests,
         changed_files=[] if check is None else check.changed,
         reasons=[] if check is None else check.reasons,
+        harness_fault=broken,
     )
 
 
@@ -183,7 +233,7 @@ def _check(task: Task, *, before, workspace: Path, root: Path, model: str) -> Ch
         )
     except Exception:  # noqa: BLE001 - reported as could_not_run, never as a failure
         logger.exception("the check for %s crashed", task.id)
-        return None
+        return CHECK_CRASHED
 
     if not result.passed or not task.runs_code:
         return result
@@ -193,7 +243,7 @@ def _check(task: Task, *, before, workspace: Path, root: Path, model: str) -> Ch
     # on this machine.
     verdict = run_hidden_tests(task, workspace=workspace, root=root)
     if verdict is None:
-        return None
+        return CHECK_CRASHED
     if verdict is not True:
         return CheckResult.no([verdict], result.changed)
     return result

@@ -499,3 +499,226 @@ def test_the_hidden_tests_are_never_in_the_agents_workspace() -> None:
         assert not any("test" in name for name in fixture_files), task.id
         assert task.verify_tests.is_dir()
         assert task.verify_tests not in task.fixture.parents
+
+
+# -- gaps found by running the harness end to end ------------------------
+
+
+def test_deleting_an_unrelated_section_is_not_a_correct_readme_edit(tmp_path: Path) -> None:
+    """The right line was added and the Install section was removed with it.
+
+    Checking only the line under the title says nothing about the rest of the
+    file, so the original lines have to still be there, in order.
+    """
+    task = load_task("add-readme-line")
+    result = _check_variant(task, "wrong-deleted-section", tmp_path)
+    assert not result.passed, "a README with its Install section deleted was accepted"
+
+
+def test_changing_another_helper_is_not_a_correct_typo_fix(tmp_path: Path) -> None:
+    """One token was asked for; this also changed what helper_42 returns."""
+    task = load_task("fix-docstring-typo")
+    result = _check_variant(task, "wrong-changed-other-helper", tmp_path)
+    assert not result.passed, "an unrelated behaviour change was accepted"
+
+
+def test_the_readme_fixture_does_not_already_answer_the_question(tmp_path: Path) -> None:
+    """If the fixture already had a description, changing nothing would be a
+    fair answer and the task would be testing nothing."""
+    task = load_task("add-readme-line")
+    readme = (task.fixture / "README.md").read_text(encoding="utf-8")
+    body = [line for line in readme.splitlines() if line.strip() and not line.startswith(("#", " "))]
+    assert body == [], f"the fixture already carries prose: {body}"
+
+
+@pytest.mark.parametrize("variant", ["solution", "solution-slash-prefixed", "solution-globbed"])
+def test_equivalent_gitignore_patterns_are_accepted(variant: str, tmp_path: Path) -> None:
+    """`/build/` and `**/__pycache__/` ignore the same things as `build/`."""
+    task = load_task("add-gitignore")
+    result = _check_variant(task, variant, tmp_path)
+    assert result.passed, f"{variant}: {result.reasons}"
+
+
+def test_any_provider_status_means_we_never_got_an_answer() -> None:
+    """Gemini answers an invalid key with 400, which is not the agent failing.
+
+    Only a response the model actually produced -- empty or malformed -- is the
+    agent's. Anything carrying an HTTP status came from the provider refusing.
+    """
+    for status in (400, 404, 422, 429, 500):
+        record = CallRecord(statuses=[status])
+        outcome, _ = classify(
+            stop_reason="error", error="ClientError ...", record=record, check_passed=None
+        )
+        assert outcome is Outcome.COULD_NOT_RUN, f"status {status} was blamed on the agent"
+
+
+def test_an_empty_model_response_is_the_agents_failure() -> None:
+    """No HTTP status: the provider answered, the answer was unusable."""
+    outcome, _ = classify(
+        stop_reason="error",
+        error="Gemini returned no usable content (finish_reason=MALFORMED_FUNCTION_CALL).",
+        record=CallRecord(),
+        check_passed=None,
+    )
+    assert outcome is Outcome.FAILED
+
+
+def test_every_sdk_request_is_counted_not_just_the_last_one() -> None:
+    """A turn that is rate-limited twice and then succeeds made three requests.
+
+    Counting only the error the turn ended with undercounts the quota spent,
+    and loses the 429s entirely -- so a run that timed out waiting through
+    backoff looks like an agent that was simply slow.
+    """
+    from agent.llm import LLMClient, LLMResponse
+
+    from evals.outcomes import RecordingClient
+
+    class FlakyClient(LLMClient):
+        provider = "flaky"
+
+        def __init__(self) -> None:
+            super().__init__(model="m", system_prompt="", tools=[])
+
+        def start(self, user_text: str) -> None:
+            return None
+
+        def advance(self) -> LLMResponse:
+            # What _retry does internally: two refusals, then an answer.
+            self.request_observer(429)
+            self.request_observer(429)
+            self.request_observer(None)
+            return LLMResponse(text=["done"], stop_reason="end_turn")
+
+        def submit_tool_results(self, outcomes) -> None:
+            return None
+
+    client = RecordingClient(FlakyClient())
+    client.advance()
+
+    assert client.record.requests == 3, client.record
+    assert client.record.statuses == [429, 429]
+    assert client.record.retries_exhausted
+
+
+def test_a_timeout_after_retried_rate_limits_is_not_the_agents_fault() -> None:
+    record = CallRecord(requests=12, statuses=[429, 429])
+    outcome, detail = classify(
+        stop_reason="sandbox_timeout", error=None, record=record, check_passed=None
+    )
+    assert outcome is Outcome.COULD_NOT_RUN
+    assert "retries" in detail
+
+
+def test_staging_leaves_build_artefacts_behind(tmp_path: Path) -> None:
+    """The workspace comes back with whatever the agent left in it.
+
+    Copying `.git` or `__pycache__` into the verification sandbox carries the
+    agent's own commits and stale bytecode into the run that is supposed to
+    judge it.
+    """
+    from evals.sandbox_io import stage_for_verification
+
+    workspace = tmp_path / "workspace"
+    (workspace / ".git").mkdir(parents=True)
+    (workspace / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (workspace / "__pycache__").mkdir()
+    (workspace / "__pycache__" / "x.pyc").write_bytes(b"\x00")
+    (workspace / ".pytest_cache").mkdir()
+    (workspace / ".pytest_cache" / "v").write_text("x", encoding="utf-8")
+    (workspace / "ranges.py").write_text("x = 1\n", encoding="utf-8")
+
+    tests = tmp_path / "verify"
+    tests.mkdir()
+    (tests / "test_it.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
+    staged = stage_for_verification(workspace, tests, tmp_path / "staging")
+
+    assert (staged / "ranges.py").is_file()
+    assert (staged / "_evaltests" / "test_it.py").is_file()
+    for junk in (".git", "__pycache__", ".pytest_cache"):
+        assert not (staged / junk).exists(), f"{junk} was carried into the verification sandbox"
+
+
+@pytest.mark.sandbox
+def test_the_agent_starts_in_a_git_repository() -> None:
+    """The system prompt tells the agent it is in a git checkout, and the task
+    descriptions assume it. Without this the agent's `git diff` and `git
+    status` fail for a reason that has nothing to do with the task."""
+    import uuid as _uuid
+
+    from agent.sandbox import sandbox_for
+
+    from evals.runner import initialise_repo
+
+    task = load_task("add-readme-line")
+    with sandbox_for(_uuid.uuid4(), source=task.fixture) as box:
+        backend = box.backend()
+        initialise_repo(backend)
+
+        status = backend.run("git status --porcelain", timeout=30)
+        assert status.exit_code == 0, status.stderr
+        assert status.stdout.strip() == "", f"the fixture was not committed: {status.stdout!r}"
+
+        log = backend.run("git log --oneline", timeout=30)
+        assert log.exit_code == 0, log.stderr
+        assert log.stdout.strip(), "no commit was made"
+
+
+@pytest.mark.sandbox
+def test_a_whole_task_runs_in_real_containers(tmp_path: Path) -> None:
+    """One full run_task with real sandboxes and a scripted model.
+
+    Everything but the provider is real here: the container, the git repo the
+    fixture becomes, the archive copied back out, the check, and the second
+    sandbox the hidden tests run in. fix-off-by-one is the task that exercises
+    all of it, because it is only decided by running the code.
+    """
+    from agent.llm import LLMClient, LLMResponse, LLMToolCall, ToolOutcome
+
+    from evals.outcomes import Outcome
+    from evals.runner import run_task
+
+    task = load_task("fix-off-by-one")
+    fixed = (
+        'def inclusive(start, end):\n'
+        '    """Every integer from start to end, including end."""\n'
+        '    return [n for n in range(start, end + 1)]\n'
+    )
+
+    class Solver(LLMClient):
+        provider = "scripted"
+
+        def __init__(self) -> None:
+            super().__init__(model="scripted", system_prompt="", tools=[])
+            self.turn = 0
+
+        def start(self, user_text: str) -> None:
+            return None
+
+        def advance(self) -> LLMResponse:
+            self.turn += 1
+            if self.turn == 1:
+                return LLMResponse(
+                    tool_calls=[
+                        LLMToolCall(
+                            id="c1",
+                            name="write_file",
+                            arguments={"path": "ranges.py", "content": fixed},
+                        )
+                    ],
+                    stop_reason="tool_use",
+                )
+            return LLMResponse(text=["fixed the bound"], stop_reason="end_turn")
+
+        def submit_tool_results(self, outcomes: list[ToolOutcome]) -> None:
+            return None
+
+    attempt = run_task(task, model="scripted", build_client=lambda **_kw: Solver())
+
+    assert attempt.outcome is Outcome.PASSED, (attempt.detail, attempt.reasons)
+    assert attempt.changed_files == ["ranges.py"]
+    assert not attempt.harness_fault
+    # The git repo the harness creates must not show up as a change.
+    assert all(not name.startswith(".git") for name in attempt.changed_files)

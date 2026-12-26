@@ -540,8 +540,9 @@ the redaction cases above. No Langfuse account or network needed.
 
 The `LangfuseTracer` itself was verified against langfuse 5.2.0 with an
 in-memory OpenTelemetry exporter — span shapes, trace grouping, usage details,
-levels and redaction. It has not yet been run against a live Langfuse project,
-so the export path over the wire is unproven.
+levels and redaction — and has been exporting to a live Langfuse project since
+November. Real runs are what surfaced the `MALFORMED_FUNCTION_CALL` that
+`edit_file` exists to avoid.
 
 ## Evaluation (smoke test)
 
@@ -579,26 +580,48 @@ characters. Three questions, all of which must hold:
 Two tasks are only decided by running the code. Their tests are copied into a
 **second, fresh sandbox** after the agent has finished -- never onto the host
 and never into the workspace the agent worked in, so there was nothing to read
-or edit.
+or edit. The agent's `.git`, `__pycache__` and `.pytest_cache` are left behind
+when staging, so its own commits and stale bytecode cannot affect the run that
+judges it.
+
+The fixture becomes a real git repository inside the sandbox before the agent
+starts: the system prompt tells it that it is working in a checkout, and the
+fixtures are stored as loose files because nesting repositories inside this one
+causes more trouble than it saves.
 
 ### Three outcomes, not two
 
 | outcome | meaning |
 |---|---|
-| `passed` | ran, and the checks held |
-| `failed` | ran, and did not solve it -- or stopped at the step limit, was refused, or timed out through its own doing |
-| `could_not_run` | 429, 5xx, a network failure, 401/403/404, or a sandbox that would not start |
+| `passed` | ran, solved it, and stopped with `end_turn` |
+| `failed` | ran and did not solve it -- or stopped at the step limit, was refused, timed out through its own doing, or produced an empty or malformed response |
+| `could_not_run` | the provider answered with an HTTP status instead of a model response, the network failed, or a sandbox would not start |
 
-`could_not_run` is kept out of the pass rate: a quota error is not evidence
-about the agent, and counting it as a failure would make the suite read worse
-the more it is run. The classification comes from the HTTP status on the
-provider exception, not from matching error text, which changes between SDK
-versions. A run that stops with anything other than `end_turn` cannot pass,
-so a run that did nothing cannot pass the change-nothing task by accident.
+**Any HTTP status means `could_not_run.`** 429 is quota, 400 is a bad key, 404
+is a bad model name; none of them are evidence about the agent. What is left --
+an error with no status at all -- is a response the model produced and the
+client could not use, and that is the agent's. The status is read off the
+provider exception rather than matched in its text, which changes between SDK
+versions.
 
-The tally is computed here rather than read back from Langfuse, which logs and
-skips an item whose check crashed. Every task is accounted for, and a missing
-or crashed result exits non-zero.
+`could_not_run` is kept out of the pass rate, which is computed over the
+attempts that actually ran. Counting a quota error as a failure would make the
+suite read worse the more it is run.
+
+A run that stops with anything other than `end_turn` cannot pass, so a run that
+did nothing cannot pass the change-nothing task by accident.
+
+### When the numbers cannot be trusted
+
+The tally is computed here, not read back from Langfuse, which logs an item
+whose check crashed and carries on. The process exits non-zero when a check
+raised, when hidden tests could not be run, when a task produced no result, or
+when the run was cut short -- and exits zero when the agent simply failed,
+because that is a result.
+
+Running out of quota stops the whole run rather than spending the rest of it on
+more of the same. The task that hit it and the ones never started are both
+counted as `could_not_run`, so the report always adds up to six.
 
 ### Cost
 
@@ -619,7 +642,14 @@ Daily quotas reset at midnight Pacific.
 [.github/workflows/eval.yml](.github/workflows/eval.yml), `workflow_dispatch`
 only. It needs `GEMINI_API_KEY`, and `LANGFUSE_PUBLIC_KEY` /
 `LANGFUSE_SECRET_KEY` to record the run, added under Settings > Secrets and
-variables > Actions.
+variables > Actions. An unset secret arrives as an empty string rather than
+being absent, so blank `LANGFUSE_*` values are dropped before the client is
+built and blank keys are reported as missing instead of used.
+
+Each task is run exactly once, inside the Langfuse experiment, with
+`max_concurrency=1` -- the SDK's default of 50 would spend a free-tier quota in
+one burst. Every item gets a categorical `outcome` score; `task_passed` is sent
+only for the items that produced a verdict.
 
 **No pass threshold yet.** A six-task suite moves in steps of about 17 points,
 so one flaky task swings the score further than most real regressions would.

@@ -15,6 +15,7 @@ import random
 import re
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -115,6 +116,12 @@ class LLMClient(ABC):
         self.model = model
         self.system_prompt = system_prompt
         self.tools = tools
+        # Called once per request actually sent, with the HTTP status when one
+        # failed and None when it succeeded. `advance()` hides retries, so a
+        # caller watching only its return value cannot see a turn that was
+        # rate-limited twice before it worked -- which is the difference
+        # between a slow agent and an exhausted quota.
+        self.request_observer: Callable[[int | None], None] | None = None
 
     @abstractmethod
     def start(self, user_text: str) -> None:
@@ -129,7 +136,7 @@ class LLMClient(ABC):
         """Append every tool result from one turn as a single conversation turn."""
 
 
-def _retry(call, describe: str):
+def _retry(call, describe: str, observe: "Callable[[int | None], None] | None" = None):
     """Retry `call` through rate limits and transient 5xx.
 
     Prefers the server's advertised retry delay over local backoff: a per-minute
@@ -139,9 +146,14 @@ def _retry(call, describe: str):
     last: Exception | None = None
     for attempt in range(MAX_RETRIES):
         try:
-            return call()
+            result = call()
+            if observe is not None:
+                observe(None)
+            return result
         except Exception as exc:  # noqa: BLE001 - re-raised below if not retryable
             status = _status_of(exc)
+            if observe is not None:
+                observe(status)
             if status not in RETRYABLE_STATUS or attempt == MAX_RETRIES - 1:
                 raise
             last = exc
@@ -324,7 +336,7 @@ class GeminiClient(LLMClient):
             )
 
         try:
-            raw = _retry(request, f"gemini {self.model}")
+            raw = _retry(request, f"gemini {self.model}", observe=self.request_observer)
         except SoftTimeLimitExceeded:
             # Celery is stopping this worker, not reporting a provider failure.
             # Normalised into LLMError the agent would answer with another turn.
@@ -492,7 +504,7 @@ class AnthropicClient(LLMClient):
             ) as stream:
                 return stream.get_final_message()
 
-        raw = _retry(call, f"anthropic {self.model}")
+        raw = _retry(call, f"anthropic {self.model}", observe=self.request_observer)
         self._messages.append({"role": "assistant", "content": raw.content})
 
         response = LLMResponse(stop_reason=raw.stop_reason or "end_turn")

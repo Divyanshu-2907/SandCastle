@@ -81,21 +81,28 @@ class RecordingClient(LLMClient):
         self.tools = getattr(inner, "tools", [])
         self.provider = getattr(inner, "provider", "unknown")
         self.record = CallRecord()
+        # Every request the SDK actually sends, retries included. `advance()`
+        # returns once per turn and hides the rest, so counting its failures
+        # undercounts the quota spent and loses the 429s that later succeeded.
+        self.request_observer = None
+        inner.request_observer = self._observe
+
+    def _observe(self, status: int | None) -> None:
+        self.record.requests += 1
+        if status is not None:
+            self.record.statuses.append(status)
 
     def start(self, user_text: str) -> None:
         self.inner.start(user_text)
 
     def advance(self) -> LLMResponse:
-        self.record.requests += 1
         try:
             return self.inner.advance()
         except LLMError as exc:
             cause = exc.__cause__
-            status = _status_of(cause) if isinstance(cause, Exception) else None
-            if status is not None:
-                self.record.statuses.append(status)
-            elif cause is not None:
-                # A transport failure: no HTTP status because no HTTP response.
+            # The observer already recorded any status. What it cannot see is a
+            # failure with no HTTP response at all.
+            if cause is not None and _status_of(cause) is None:
                 self.record.transport_failures += 1
             raise
 
@@ -122,8 +129,12 @@ def classify(
     if record.transport_failures:
         return Outcome.COULD_NOT_RUN, "could not reach the provider"
 
+    # Any HTTP status means the provider answered with a refusal rather than a
+    # model response -- 400 for a bad key, 404 for a bad model name, 429 for
+    # quota. None of those are evidence about the agent. What is left, an error
+    # with no status, is a response the model produced and we could not use.
     status = record.last_status
-    if error is not None and status in INFRASTRUCTURE_STATUS:
+    if error is not None and status is not None:
         return Outcome.COULD_NOT_RUN, f"provider returned {status}"
 
     if stop_reason in {"sandbox_timeout", "task_timeout"}:

@@ -15,6 +15,8 @@ from pathlib import Path
 from agent.backends import WORKSPACE_DIR
 from agent.sandbox import SandboxError
 
+from evals.checks import IGNORED_PARTS
+
 WORKSPACE_NAME = Path(WORKSPACE_DIR).name
 
 
@@ -68,7 +70,10 @@ def stage_for_verification(workspace: Path, tests: Path, staging: Path) -> Path:
     there was nothing to read or edit.
     """
     staged = staging / "verify"
-    shutil.copytree(workspace, staged)
+    # The agent may have committed, left bytecode, or run pytest. None of that
+    # belongs in the run that judges it: a stale .pyc can shadow the source the
+    # tests are meant to import.
+    shutil.copytree(workspace, staged, ignore=shutil.ignore_patterns(*IGNORED_PARTS))
     shutil.copytree(tests, staged / "_evaltests", dirs_exist_ok=True)
     return staged
 
