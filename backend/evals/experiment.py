@@ -36,18 +36,34 @@ LANGFUSE_VARS = ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_HOST", 
 
 
 def clean_langfuse_env(environ: dict[str, str]) -> dict[str, str]:
-    """Drop blank Langfuse variables.
-
-    An unset GitHub secret arrives as an empty string rather than being absent,
-    and `Langfuse(host="")` builds its URLs against an empty base, which fails
-    with "Request URL is missing an 'http://' or 'https://' protocol" rather
-    than falling back to the default host.
-    """
+    """A copy with blank Langfuse variables removed."""
     cleaned = dict(environ)
     for name in LANGFUSE_VARS:
         if name in cleaned and not cleaned[name].strip():
             del cleaned[name]
     return cleaned
+
+
+def scrub_langfuse_env() -> list[str]:
+    """Delete blank Langfuse variables from the real environment.
+
+    An unset GitHub secret arrives as an empty string rather than being absent,
+    and the SDK reads the environment itself whenever `host` is None. A blank
+    `LANGFUSE_BASE_URL` wins over the default and leaves `_base_url` empty, so
+    every request is built against nothing and fails with "Request URL is
+    missing an 'http://' or 'https://' protocol".
+
+    Cleaning a copy is not enough: the SDK never sees the copy. Measured on
+    langfuse 5.2.0, a blank LANGFUSE_HOST is harmless and a blank
+    LANGFUSE_BASE_URL is not, so both go.
+    """
+    removed = []
+    for name in LANGFUSE_VARS:
+        value = os.environ.get(name)
+        if value is not None and not value.strip():
+            del os.environ[name]
+            removed.append(name)
+    return removed
 
 
 def langfuse_host(environ: dict[str, str]) -> str | None:
@@ -187,13 +203,30 @@ def build_task_function(report: Report, *, model: str, tracer, build_client, by_
     from langfuse import Evaluation
 
     def task_fn(*, item, **_kwargs):
-        task_id = (item.input or {}).get("task_id") if isinstance(item.input, dict) else None
+        task_id = _task_id_of(item)
         task = by_id.get(task_id)
         if task is None:
             report.missing.append(str(task_id))
             return {"error": f"unknown task {task_id!r}"}
 
-        attempt = run_task(task, model=model, tracer=tracer, build_client=build_client)
+        # Everything is handled here rather than around the runner. Langfuse
+        # gathers the items with return_exceptions=True, so anything raised
+        # from this function is logged against its item and never reaches the
+        # caller: an exception escaping would abort nothing and record nothing.
+        if report.aborted:
+            attempt = _not_run(task, model, "not attempted: the run was stopped")
+        else:
+            try:
+                attempt = run_task(task, model=model, tracer=tracer, build_client=build_client)
+            except QuotaExhausted as exc:
+                report.aborted = str(exc)
+                attempt = _not_run(task, model, "the provider quota ran out")
+            except Exception as exc:  # noqa: BLE001 - our bug, not a verdict
+                logger.exception("task %s crashed outside the agent", task.id)
+                report.aborted = report.aborted or f"{task.id} crashed: {exc}"
+                attempt = _not_run(task, model, f"the harness crashed: {exc}")
+                attempt.harness_fault = True
+
         report.attempts.append(attempt)
         return attempt.as_dict()
 
@@ -206,11 +239,28 @@ def build_task_function(report: Report, *, model: str, tracer, build_client, by_
         if attempt is None:
             return []
         return [
-            Evaluation(name=name, value=value, data_type=data_type)
+            Evaluation(
+                name=name,
+                value=value,
+                data_type=data_type,
+                metadata={"task_id": attempt.task_id},
+            )
             for name, value, data_type in _scores(attempt)
         ]
 
     return task_fn, evaluator
+
+
+def _task_id_of(item) -> str | None:
+    """The task id, whichever shape the runner hands over.
+
+    A dataset item carries `.input`; a local item passed as `data=` arrives as
+    a plain dict.
+    """
+    payload = getattr(item, "input", None)
+    if payload is None and isinstance(item, dict):
+        payload = item.get("input")
+    return payload.get("task_id") if isinstance(payload, dict) else None
 
 
 def run_locally(tasks: list[Task], *, model: str, tracer=None, build_client=None) -> Report:
@@ -260,9 +310,9 @@ def run_experiment(client, tasks: list[Task], *, model: str, tracer=None, build_
             max_concurrency=MAX_CONCURRENCY,
             metadata={"model": model},
         )
-    except QuotaExhausted as exc:
-        report.aborted = str(exc)
     except Exception as exc:  # noqa: BLE001 - reported, never mistaken for a result
+        # Not where a task's own failure arrives: the runner catches those per
+        # item. This is the runner itself falling over.
         logger.exception("the experiment runner failed")
         report.aborted = report.aborted or f"the experiment runner failed: {exc}"
 
@@ -299,7 +349,11 @@ def main(argv: list[str] | None = None) -> int:
     except ImportError:  # pragma: no cover - python-dotenv is a dependency
         pass
 
-    environ = clean_langfuse_env(dict(os.environ))
+    # Before any client is built: the SDK reads these itself.
+    scrubbed = scrub_langfuse_env()
+    if scrubbed:
+        logger.info("ignoring blank %s", ", ".join(scrubbed))
+    environ = dict(os.environ)
     tasks = load_tasks()
     client = None
     tracer = None
@@ -357,6 +411,7 @@ __all__ = [
     "MAX_CONCURRENCY",
     "Report",
     "clean_langfuse_env",
+    "scrub_langfuse_env",
     "langfuse_host",
     "main",
     "run_experiment",

@@ -11,6 +11,7 @@ reworded.
 status is on the exception's `__cause__`.
 """
 
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -37,17 +38,31 @@ class QuotaExhausted(RuntimeError):
     """
 
 
+# A timeout counts as the provider's fault only when waiting on it took at
+# least this share of the budget. One 429 the client recovered from early on
+# says nothing about where the remaining minutes went.
+PROVIDER_WAIT_SHARE = 0.5
+
+
 @dataclass(slots=True)
 class CallRecord:
     """What the model layer actually did, gathered by wrapping the client."""
 
     requests: int = 0
+    # Every status seen, retried-past ones included. Kept for reporting, never
+    # for deciding: a 429 that later succeeded is not why a run ended.
     statuses: list[int] = field(default_factory=list)
+    # The status of the most recent request, success included (None). This is
+    # the request that ended the run, and the only one classification reads.
+    final_status: int | None = None
     transport_failures: int = 0
+    # Wall-clock time inside turns that hit a retryable status: the closest
+    # honest measure of time spent waiting on the provider's own backoff.
+    provider_wait_seconds: float = 0.0
 
     @property
     def last_status(self) -> int | None:
-        return self.statuses[-1] if self.statuses else None
+        return self.final_status
 
     @property
     def saw_infrastructure_trouble(self) -> bool:
@@ -55,15 +70,10 @@ class CallRecord:
             status in INFRASTRUCTURE_STATUS for status in self.statuses
         )
 
-    @property
-    def retries_exhausted(self) -> bool:
-        """Every attempt for one turn came back refused.
-
-        `_retry` makes up to MAX_RETRIES attempts internally; this layer sees
-        one LLMError per turn, so the signal is that the turn failed at all
-        with a retryable status.
-        """
-        return any(status in RETRYABLE_STATUS for status in self.statuses)
+    def mostly_waiting(self, time_limit_seconds: float | None) -> bool:
+        if not time_limit_seconds:
+            return False
+        return self.provider_wait_seconds >= PROVIDER_WAIT_SHARE * time_limit_seconds
 
 
 class RecordingClient(LLMClient):
@@ -89,6 +99,7 @@ class RecordingClient(LLMClient):
 
     def _observe(self, status: int | None) -> None:
         self.record.requests += 1
+        self.record.final_status = status
         if status is not None:
             self.record.statuses.append(status)
 
@@ -96,6 +107,8 @@ class RecordingClient(LLMClient):
         self.inner.start(user_text)
 
     def advance(self) -> LLMResponse:
+        started = time.monotonic()
+        seen = len(self.record.statuses)
         try:
             return self.inner.advance()
         except LLMError as exc:
@@ -105,6 +118,12 @@ class RecordingClient(LLMClient):
             if cause is not None and _status_of(cause) is None:
                 self.record.transport_failures += 1
             raise
+        finally:
+            # A turn that hit a retryable status spent its time waiting rather
+            # than thinking. Attributed whole, which overstates a little and is
+            # the safe direction: it never blames the agent for the wait.
+            if any(code in RETRYABLE_STATUS for code in self.record.statuses[seen:]):
+                self.record.provider_wait_seconds += time.monotonic() - started
 
     def submit_tool_results(self, outcomes) -> None:
         self.inner.submit_tool_results(outcomes)
@@ -121,6 +140,7 @@ def classify(
     record: CallRecord,
     check_passed: bool | None,
     sandbox_failed: bool = False,
+    time_limit_seconds: float | None = None,
 ) -> tuple[Outcome, str]:
     """Decide what one attempt counts as, and say why in one line."""
     if sandbox_failed:
@@ -141,8 +161,9 @@ def classify(
         # The watchdog fired. Whose fault that is depends on what the time went
         # on: an agent that looped is a failure, but a run that spent its budget
         # waiting out the provider's own backoff never got to try.
-        if record.retries_exhausted:
-            return Outcome.COULD_NOT_RUN, "ran out of time waiting on provider retries"
+        if record.mostly_waiting(time_limit_seconds):
+            waited = round(record.provider_wait_seconds)
+            return Outcome.COULD_NOT_RUN, f"spent {waited}s of its budget waiting on the provider"
         return Outcome.FAILED, "exceeded its time budget"
 
     if error is not None:
@@ -163,6 +184,7 @@ def classify(
 
 __all__ = [
     "AGENT_FAULT_STOPS",
+    "PROVIDER_WAIT_SHARE",
     "INFRASTRUCTURE_STATUS",
     "MAX_RETRIES",
     "CallRecord",

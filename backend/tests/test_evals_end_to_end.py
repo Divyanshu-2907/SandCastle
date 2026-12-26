@@ -20,6 +20,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from langfuse import Langfuse  # noqa: E402
+
 from agent.llm import LLMClient, LLMResponse, LLMToolCall, ToolOutcome  # noqa: E402
 
 from evals.outcomes import Outcome, QuotaExhausted  # noqa: E402
@@ -161,35 +163,71 @@ class FakeItem:
         self.input = {"task_id": task_id, "description": task_id}
 
 
-class FakeDataset:
-    def __init__(self, recorder: "FakeLangfuse") -> None:
-        self.recorder = recorder
+class OfflineDataset:
+    """Hands the items to the real experiment runner.
 
-    def run_experiment(self, *, name, task, evaluators, max_concurrency, **kwargs):
-        self.recorder.experiments.append(
-            {"name": name, "max_concurrency": max_concurrency, "metadata": kwargs.get("metadata")}
+    Only the dataset fetch is faked. `run_experiment` below is langfuse 5.2.0's
+    own, so the behaviour that matters here -- it gathers every item with
+    return_exceptions=True, which is why an exception raised in the task
+    function never reaches the caller -- is the real behaviour and not a
+    convenient imitation.
+    """
+
+    def __init__(self, client: "OfflineLangfuse") -> None:
+        self.client = client
+
+    def run_experiment(self, **kwargs):
+        self.client.experiments.append(
+            {
+                "name": kwargs.get("name"),
+                "max_concurrency": kwargs.get("max_concurrency"),
+                "metadata": kwargs.get("metadata"),
+            }
         )
-        for item in [FakeItem(task_id) for task_id in TASK_IDS]:
-            output = task(item=item)
-            for evaluator in evaluators:
-                for evaluation in evaluator(output=output, item=item):
-                    self.recorder.scores.append(
-                        (item.input["task_id"], evaluation.name, evaluation.value)
-                    )
-        return {"ok": True}
+        data = [
+            {"id": f"sandcastle-smoke:{task_id}",
+             "input": {"task_id": task_id, "description": task_id},
+             "expected_output": task_id}
+            for task_id in TASK_IDS
+        ]
+        return self.client.run_experiment(data=data, **kwargs)
 
 
-class FakeLangfuse:
-    def __init__(self) -> None:
+class OfflineLangfuse(Langfuse):
+    """The real client, with only score delivery intercepted."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
         self.experiments: list[dict] = []
         self.scores: list[tuple[str, str, object]] = []
         self.flushed = False
 
-    def get_dataset(self, name: str) -> FakeDataset:
-        return FakeDataset(self)
+    def get_dataset(self, name: str, **_kwargs) -> "OfflineDataset":
+        return OfflineDataset(self)
+
+    def create_score(self, *, name, value, **kwargs):
+        self.scores.append((kwargs.get("metadata", {}).get("task_id"), name, value))
+        return None
 
     def flush(self) -> None:
         self.flushed = True
+
+
+def offline_client() -> "OfflineLangfuse":
+    """A real Langfuse client that exports spans to memory and sends nothing."""
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    client = OfflineLangfuse(
+        public_key=f"pk-lf-{uuid.uuid4().hex[:8]}",
+        secret_key="sk-lf-offline",
+        host="http://127.0.0.1:9",
+        span_exporter=exporter,
+        flush_at=1000,
+        flush_interval=60,
+    )
+    client.exporter = exporter
+    return client
 
 
 def run_suite(tmp_path: Path, monkeypatch, *, fails: set[str] | None = None):
@@ -209,7 +247,7 @@ def run_suite(tmp_path: Path, monkeypatch, *, fails: set[str] | None = None):
 
     monkeypatch.setattr(experiment, "run_task", tracked)
 
-    client = FakeLangfuse()
+    client = offline_client()
     report = experiment.run_experiment(client, load_tasks(), model="scripted")
     return report, client
 
@@ -274,33 +312,48 @@ def test_a_crashed_check_cannot_exit_zero(fake_sandbox, tmp_path, monkeypatch) -
     assert [s for s in client.scores if s[1] == "task_passed"] == []
 
 
-def test_running_out_of_quota_still_reports_six(fake_sandbox, tmp_path, monkeypatch) -> None:
-    """It used to print 0 / 0 / 0 out of 6, which says nothing happened."""
+def test_running_out_of_quota_stops_after_one_task(
+    fake_sandbox, tmp_path, monkeypatch, capsys
+) -> None:
+    """The quota goes on the first task; the other five must not even start.
+
+    Langfuse gathers every item with return_exceptions=True, so raising out of
+    the task function would neither stop the run nor record anything -- all six
+    would start, nothing would be scored, and the report would read 0/0/0.
+    """
     import evals.experiment as experiment
 
+    started: list[str] = []
     real_run_task = experiment.run_task
-    calls = {"n": 0}
 
-    def quota_after_two(task, **kwargs):
-        calls["n"] += 1
-        if calls["n"] > 2:
-            raise QuotaExhausted("the provider is still refusing after every retry")
-        kwargs["build_client"] = lambda **_kw: ScriptedSolver(
-            task_id=task.id, solve=True, tmp_path=tmp_path
-        )
-        return real_run_task(task, **kwargs)
+    def quota_immediately(task, **kwargs):
+        started.append(task.id)
+        raise QuotaExhausted("the provider is still refusing after every retry")
 
-    monkeypatch.setattr(experiment, "run_task", quota_after_two)
+    monkeypatch.setattr(experiment, "run_task", quota_immediately)
 
-    client = FakeLangfuse()
+    client = offline_client()
     report = experiment.run_experiment(client, load_tasks(), model="scripted")
     print("\n" + report.render())
 
+    # Exactly one task started. The rest were answered without a sandbox or a
+    # model call, because run_task was never reached for them.
+    assert started == [TASK_IDS[0]], started
+
     assert report.total == 6, report.render()
-    assert report.count(Outcome.PASSED) == 2
-    assert report.count(Outcome.COULD_NOT_RUN) == 4
+    assert report.count(Outcome.COULD_NOT_RUN) == 6
+    assert report.count(Outcome.PASSED) == 0
+    assert report.pass_rate is None
     assert not report.sound, "an aborted run must exit non-zero"
     assert "aborted" in report.render()
+
+    # Every item is still scored, so a filtered view cannot silently lose them.
+    outcomes = [score for score in client.scores if score[1] == "outcome"]
+    assert len(outcomes) == 6, client.scores
+    assert {score[2] for score in outcomes} == {"could_not_run"}
+    assert [score for score in client.scores if score[1] == "task_passed"] == []
+
+    assert real_run_task is not None
 
 
 def _scripted_main(monkeypatch, tmp_path, *, solve: bool):
@@ -425,3 +478,77 @@ def test_a_blank_key_is_treated_as_missing(monkeypatch, capsys) -> None:
     assert code == 2
     assert "LANGFUSE_PUBLIC_KEY" in out
     assert "--no-langfuse" in out
+
+
+def test_a_blank_base_url_in_the_environment_cannot_reach_the_sdk(
+    fake_sandbox, tmp_path, monkeypatch
+) -> None:
+    """The failure this prevents, reproduced through main().
+
+    Measured on langfuse 5.2.0: with LANGFUSE_BASE_URL="" in os.environ and
+    host=None, the client's _base_url is "" and every request is built against
+    nothing. Cleaning a copy of the environment does not help, because the SDK
+    reads the real one.
+    """
+    import evals.experiment as experiment
+
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-offline")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-offline")
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "")
+    monkeypatch.setenv("LANGFUSE_HOST", "")
+
+    built: list[object] = []
+
+    def capture(client, tasks, **kwargs):
+        built.append(client)
+        return experiment.Report(model=kwargs.get("model", "scripted"))
+
+    monkeypatch.setattr(experiment, "run_experiment", capture)
+    monkeypatch.setattr(experiment, "upsert", lambda *_a, **_kw: [])
+
+    experiment.main(["--model", "scripted"])
+
+    assert built, "main() never built a client"
+    base = built[0]._base_url
+    assert base.startswith("http"), f"the SDK was given an empty base URL: {base!r}"
+
+
+def test_a_blank_base_url_really_does_break_an_unscrubbed_client() -> None:
+    """The other half of the claim, measured in a fresh process.
+
+    A subprocess rather than this one: the SDK keeps global state across
+    clients, so a client built earlier in the session answers with the base URL
+    it was created with. A worker and a CI job are fresh processes, which is
+    the case this is about.
+
+    If this ever stops failing, the scrub has become unnecessary and should be
+    reconsidered rather than kept out of habit.
+    """
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    # Both blank, which is the shape CI produces: the workflow passes
+    # LANGFUSE_HOST from a secret that may not exist, and the compose file and
+    # .env carry LANGFUSE_BASE_URL. Measured: either one blank on its own is
+    # harmless, and the two together are not.
+    env = dict(os.environ)
+    env["LANGFUSE_BASE_URL"] = ""
+    env["LANGFUSE_HOST"] = ""
+    snippet = textwrap.dedent(
+        """
+        from langfuse import Langfuse
+
+        client = Langfuse(public_key="pk-lf-probe", secret_key="sk", host=None)
+        print(repr(client._base_url))
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", snippet], env=env, capture_output=True, text=True, timeout=120
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "''", (
+        "langfuse no longer breaks on a blank LANGFUSE_BASE_URL; "
+        f"the scrub may be obsolete (got {result.stdout.strip()})"
+    )

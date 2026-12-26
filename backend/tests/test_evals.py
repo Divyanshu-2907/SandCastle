@@ -20,7 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from evals.checks import compare, run_check, snapshot, whitespace_complaints  # noqa: E402
-from evals.outcomes import CallRecord, Outcome, classify  # noqa: E402
+from evals.outcomes import CallRecord, Outcome, QuotaExhausted, classify  # noqa: E402
 from evals.registry import load_task, load_tasks  # noqa: E402
 from evals.variants import apply_variant, variant_names  # noqa: E402
 
@@ -192,7 +192,7 @@ def test_a_run_that_stopped_early_cannot_pass() -> None:
 
 @pytest.mark.parametrize("status", [429, 500, 503, 401, 403, 404])
 def test_provider_problems_are_not_the_agents_fault(status: int) -> None:
-    record = CallRecord(statuses=[status])
+    record = CallRecord(statuses=[status], final_status=status)
     outcome, _ = classify(
         stop_reason="error", error="something", record=record, check_passed=None
     )
@@ -224,16 +224,6 @@ def test_a_timeout_the_agent_caused_is_a_failure() -> None:
         stop_reason="sandbox_timeout", error=None, record=CallRecord(), check_passed=None
     )
     assert outcome is Outcome.FAILED
-
-
-def test_a_timeout_spent_waiting_on_the_provider_is_not() -> None:
-    """The run never got a fair attempt; it spent its budget in backoff."""
-    record = CallRecord(statuses=[429, 429])
-    outcome, detail = classify(
-        stop_reason="sandbox_timeout", error=None, record=record, check_passed=None
-    )
-    assert outcome is Outcome.COULD_NOT_RUN
-    assert "retries" in detail
 
 
 def test_a_crashed_check_is_not_a_failure() -> None:
@@ -546,7 +536,7 @@ def test_any_provider_status_means_we_never_got_an_answer() -> None:
     agent's. Anything carrying an HTTP status came from the provider refusing.
     """
     for status in (400, 404, 422, 429, 500):
-        record = CallRecord(statuses=[status])
+        record = CallRecord(statuses=[status], final_status=status)
         outcome, _ = classify(
             stop_reason="error", error="ClientError ...", record=record, check_passed=None
         )
@@ -598,17 +588,13 @@ def test_every_sdk_request_is_counted_not_just_the_last_one() -> None:
     client.advance()
 
     assert client.record.requests == 3, client.record
+    # The full list is kept for reporting...
     assert client.record.statuses == [429, 429]
-    assert client.record.retries_exhausted
+    # ...but the request that ended the turn succeeded, and that is what the
+    # classification reads.
+    assert client.record.final_status is None
 
 
-def test_a_timeout_after_retried_rate_limits_is_not_the_agents_fault() -> None:
-    record = CallRecord(requests=12, statuses=[429, 429])
-    outcome, detail = classify(
-        stop_reason="sandbox_timeout", error=None, record=record, check_passed=None
-    )
-    assert outcome is Outcome.COULD_NOT_RUN
-    assert "retries" in detail
 
 
 def test_staging_leaves_build_artefacts_behind(tmp_path: Path) -> None:
@@ -722,3 +708,107 @@ def test_a_whole_task_runs_in_real_containers(tmp_path: Path) -> None:
     assert not attempt.harness_fault
     # The git repo the harness creates must not show up as a change.
     assert all(not name.startswith(".git") for name in attempt.changed_files)
+
+
+# -- the fixture itself ---------------------------------------------------
+
+
+def test_the_typo_sits_in_a_docstring() -> None:
+    """It was a stray string after helper_06's return: dead code, not a
+    docstring, and it had eaten the blank line between two helpers."""
+    import ast
+
+    task = load_task("fix-docstring-typo")
+    source = (task.fixture / "numeric.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    assert source.count("Retrun") == 1, "the typo should appear exactly once"
+
+    functions = {
+        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+    assert ast.get_docstring(functions["helper_10"]) == "Retrun value plus 10."
+
+    # No function may carry a loose string statement after its return.
+    for name, node in functions.items():
+        extra = [
+            statement
+            for statement in node.body[1:]
+            if isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        ]
+        assert not extra, f"{name} has a stray string statement"
+
+
+def test_the_fixture_is_evenly_spaced() -> None:
+    task = load_task("fix-docstring-typo")
+    source = (task.fixture / "numeric.py").read_text(encoding="utf-8")
+    assert "\n\n\n\n" not in source, "more than two blank lines somewhere"
+    assert source.count("def helper_") == 60
+
+
+# -- classifying from the request that ended the run ----------------------
+
+
+def test_a_recovered_rate_limit_does_not_decide_the_outcome() -> None:
+    """429, then success, then an unusable reply.
+
+    The run failed on an empty model response. Reading any earlier status
+    would call it a quota problem and, worse, abort the whole suite.
+    """
+    record = CallRecord(requests=3, statuses=[429], final_status=None)
+    outcome, _ = classify(
+        stop_reason="error",
+        error="Gemini returned no usable content (finish_reason=MALFORMED_FUNCTION_CALL).",
+        record=record,
+        check_passed=None,
+    )
+    assert outcome is Outcome.FAILED
+
+
+def test_the_status_that_ended_the_run_is_the_one_that_counts() -> None:
+    record = CallRecord(requests=4, statuses=[429, 500], final_status=500)
+    outcome, detail = classify(
+        stop_reason="error", error="boom", record=record, check_passed=None
+    )
+    assert outcome is Outcome.COULD_NOT_RUN
+    assert "500" in detail
+
+
+def test_a_brief_backoff_does_not_excuse_a_timeout() -> None:
+    """One recovered 429 early on says nothing about where the time went."""
+    record = CallRecord(requests=9, statuses=[429], provider_wait_seconds=4.0)
+    outcome, _ = classify(
+        stop_reason="sandbox_timeout",
+        error=None,
+        record=record,
+        check_passed=None,
+        time_limit_seconds=300,
+    )
+    assert outcome is Outcome.FAILED
+
+
+def test_a_timeout_mostly_spent_in_backoff_is_not_the_agents_fault() -> None:
+    record = CallRecord(requests=9, statuses=[429, 429], provider_wait_seconds=200.0)
+    outcome, detail = classify(
+        stop_reason="sandbox_timeout",
+        error=None,
+        record=record,
+        check_passed=None,
+        time_limit_seconds=300,
+    )
+    assert outcome is Outcome.COULD_NOT_RUN
+    assert "provider" in detail
+
+
+def test_only_a_final_rate_limit_stops_the_whole_run() -> None:
+    """A 429 the client recovered from must not abort the suite."""
+    from evals.runner import _raise_if_out_of_quota
+
+    recovered = CallRecord(requests=3, statuses=[429], final_status=None)
+    _raise_if_out_of_quota(recovered, Outcome.FAILED)  # does not raise
+
+    exhausted = CallRecord(requests=6, statuses=[429, 429], final_status=429)
+    with pytest.raises(QuotaExhausted):
+        _raise_if_out_of_quota(exhausted, Outcome.COULD_NOT_RUN)

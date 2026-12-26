@@ -167,6 +167,7 @@ def _attempt(task, *, model, tracer, build_client, root, record) -> Attempt:
             # Before teardown: the volume goes when the container does.
             workspace = copy_workspace_out(box.container, root / "out")
             timed_out = box.timed_out
+            time_limit = getattr(box.limits, "wall_clock_seconds", None)
     except SandboxError as exc:
         outcome, detail = classify(
             stop_reason="error", error=str(exc), record=record,
@@ -186,6 +187,7 @@ def _attempt(task, *, model, tracer, build_client, root, record) -> Attempt:
         error=result.error,
         record=record,
         check_passed=None if check is None else check.passed,
+        time_limit_seconds=time_limit,
     )
     _raise_if_out_of_quota(record, outcome)
 
@@ -215,7 +217,7 @@ def _raise_if_out_of_quota(record: CallRecord, outcome: Outcome) -> None:
     quota is gone, and on a daily quota every remaining task would only record
     another could_not_run.
     """
-    if outcome is Outcome.COULD_NOT_RUN and 429 in record.statuses:
+    if outcome is Outcome.COULD_NOT_RUN and record.final_status == 429:
         raise QuotaExhausted("the provider is still refusing after every retry; stopping the run")
 
 

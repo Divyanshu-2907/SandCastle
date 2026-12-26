@@ -29,7 +29,7 @@ def helper_05(value):
 def helper_06(value):
     """Return value plus 6."""
     return value + 6
-    """Retrun value plus 10."""
+
 
 def helper_07(value):
     """Return value plus 7."""
@@ -47,7 +47,7 @@ def helper_09(value):
 
 
 def helper_10(value):
-    """Return value plus 10."""
+    """Retrun value plus 10."""
     return value + 10
 
 
